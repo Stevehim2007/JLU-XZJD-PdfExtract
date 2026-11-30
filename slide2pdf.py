@@ -27,6 +27,7 @@ slide2pdf —— 把"课件录屏视频"还原成 PDF。
 """
 import argparse
 import csv
+import glob
 import hashlib
 import json
 import os
@@ -1116,8 +1117,13 @@ def wipe_metrics(a, ink_thr=200, band_ink=0.002):
 
 
 def pair_metrics(S, i, j):
-    a = np.asarray(S[i % len(S)]).astype(np.int16)
-    b = np.asarray(S[j % len(S)]).astype(np.int16)
+    n = len(S)
+    if not (0 <= i < n and 0 <= j < n):
+        # 以前这里用 i % len(S)：索引越界时会"绕回"去比错的帧，
+        # 结果就是重复页没被发现（PDF 里出现重复页的元凶之一）。
+        raise IndexError("pair_metrics 索引越界：%d/%d（共 %d 页）" % (i, j, n))
+    a = np.asarray(S[i]).astype(np.int16)
+    b = np.asarray(S[j]).astype(np.int16)
     d = np.abs(a - b)
     chg = float((d > DIFF).mean()) * 100
     loss = float(((a < 200) & (b >= 200)).mean()) * 100   # 上一页有、这一页没了
@@ -1125,29 +1131,77 @@ def pair_metrics(S, i, j):
     return chg, loss, add
 
 
-def dedupe(S, cands, verbose=False, only=None):
-    """剔除重复页，并把同一页的"逐步补内容(build)"合并成最完整的那一帧。
+def _classify(chg, loss, add):
+    """给一对页面下结论：dup(重复) / build(同页补内容) / back(内容反而变少) / None(不同页)。"""
+    if chg < 3.0 or (chg < 10.0 and loss < 8.0 and add < 8.0):
+        return "dup"
+    if chg < 60.0:
+        if loss <= 2.0 and add >= 0.5:
+            return "build"          # 正向 build：后一帧更完整
+        if add <= 2.0 and loss >= 0.5:
+            return "back"           # 反向：后一帧反而更少（回退/淡出前的缺内容态）
+    return None
 
-    相邻两帧若"只增不减"（loss≈0 且 add>0），说明是同一页在往下加内容/播动画，
-    丢掉旧的那帧、保留新的（更完整）；这样中间态（看着像"被白块盖住/内容不全"）
-    不会被当成一页。
+
+def dedupe(S, cands, verbose=False, only=None, mode="both", window=None, coarse_thr=12.0):
+    """剔除重复页 + 合并同一页的多个 build 态。
+
+    mode:
+      "dup"   只处理"重复帧"（像素几乎一样）—— 用于 AI 之前的预清理
+      "merge" 只处理 build/回退（同页内容多寡不同）—— 用于 AI 之后
+      "both"  两者都做（不用 AI 时的默认）
+
+    window: 只和最近 N 张保留页比（None = 和所有保留页比，默认，能抓住"翻回去重讲"的重复页）。
+    coarse_thr: 先用 1/8 缩略图粗筛，粗差 > 该值就跳过（省时间、也避免乱合并）。
+    为什么：老师经常往回翻/重复播放，同一页隔了几页又出现，只比相邻那张是漏检的
+    （这正是之前 PDF 里出现重复页的主因之一）。
     """
     keep, why = [], []
-    order = list(only) if only is not None else range(len(cands))
+    order = list(only) if only is not None else list(range(len(cands)))
+    # 粗筛签名（1/8 缩略图），用来快速判断"值不值得细算"
+    coarse = {}
+    for i in order:
+        a = np.asarray(S[i])
+        coarse[i] = a[::8, ::8].astype(np.int16)
+    do_dup = mode in ("dup", "both")
+    do_merge = mode in ("merge", "both")
     for i in order:
         c = cands[i]
         if not keep:
             keep.append(i)
             continue
-        chg, loss, add = pair_metrics(S, cands[keep[-1]]["frame"], c["frame"])
-        if loss <= 2.0 and add >= 0.5 and chg < 60.0:
+        hit = None
+        lo = 0 if window is None else max(0, len(keep) - window)
+        ci = coarse[i]
+        for j in range(len(keep) - 1, lo - 1, -1):
+            k = keep[j]
+            if ci is not None and coarse[k] is not None:
+                if float(np.abs(coarse[k] - ci).mean()) > coarse_thr:
+                    continue
+            chg, loss, add = pair_metrics(S, k, i)
+            kind = _classify(chg, loss, add)
+            if kind in ("dup", "back") and do_dup:
+                hit = (j, kind, chg, loss, add)
+                break
+            if kind in ("build", "back") and do_merge:
+                hit = (j, kind, chg, loss, add)
+                break
+            if kind == "dup" and do_merge:      # merge 模式下也顺手去重复
+                hit = (j, kind, chg, loss, add)
+                break
+        if hit is None:
+            keep.append(i)
+            continue
+        j, kind, chg, loss, add = hit
+        if kind == "dup":
+            why.append((i, "重复页（与 %s 几乎相同）" % tc(cands[keep[j]]["t"]),
+                        chg, loss, add))
+        elif kind == "build":
             why.append((i, "同页补内容(build)，保留更完整的一帧", chg, loss, add))
-            keep[-1] = i
-            continue
-        if chg < 3.0 or (chg < 10.0 and loss < 8.0 and add < 8.0):
-            why.append((i, "重复页", chg, loss, add))
-            continue
-        keep.append(i)
+            keep[j] = i
+        else:  # back
+            why.append((i, "同页但内容更少（回退态），保留前面更完整的那张",
+                        chg, loss, add))
     if verbose:
         for i, r, chg, loss, add in why:
             log("  合并 %s  ←  %s (chg=%.1f loss=%.1f add=%.1f)"
@@ -1861,21 +1915,27 @@ def _ai_request(endpoint, key, model, images, timeout=180, strict=None):
     return data["choices"][0]["message"]["content"]
 
 
-def ai_decide(ai_dir, cands, small, endpoint, key, model, batch=8):
-    """让模型逐批判定，返回 {候选索引: keep(bool)}。"""
+def ai_decide(ai_dir, cands, small, endpoint, key, model, batch=8, only=None):
+    """让模型逐批判定，返回 {候选索引: keep(bool)}。
+
+    only: 只判这些候选（AI 之前的"重复帧预清理"已经去掉的那些就不再送模型）。
+    注意 i 是"这一批里的第几张"，要按位置映射回全局索引 —— 否则 batch>1 时会错位。
+    """
     dec = {}
     n = len(cands)
     if not key:
         raise SystemExit("--ai api 需要密钥：--ai-key 或环境变量 "
                          "SLIDE2PDF_AI_KEY / OPENAI_API_KEY")
-    bar = Bar(n, "  AI 判定")
-    for s0 in range(0, n, batch):
-        idx = list(range(s0, min(n, s0 + batch)))
-        imgs = [_b64_png(SW, SH, bytes(np.asarray(small[i]).tobytes()), 0) for i in idx]
+    idx_all = list(only) if only is not None else list(range(n))
+    tot = len(idx_all)
+    bar = Bar(tot, "  AI 判定")
+    for s0 in range(0, tot, batch):
+        pos = list(range(s0, min(tot, s0 + batch)))
+        gids = [idx_all[p] for p in pos]
+        imgs = [_b64_png(SW, SH, bytes(np.asarray(small[g]).tobytes()), 0) for g in gids]
         txt = _ai_request(endpoint, key, model, imgs)
         got = _parse_ai_json(txt)
-        if not got and n:
-            # 有些模型爱先讲一段理由再给 JSON，甚至干脆不给 —— 追问一次
+        if not got:
             txt2 = _ai_request(endpoint, key, model, imgs,
                                strict="只输出 JSON 数组，不要任何解释文字、不要代码围栏。")
             got = _parse_ai_json(txt2)
@@ -1884,25 +1944,27 @@ def ai_decide(ai_dir, cands, small, endpoint, key, model, batch=8):
                     % txt.strip().replace("\n", " ")[:80])
         for e in got:
             try:
-                i = int(e.get("i"))
+                p = int(e.get("i"))
             except (TypeError, ValueError):
                 continue
-            if 0 <= i < n:
-                dec[i] = bool(e.get("keep", True))
-                if dec[i]:
-                    log("  AI 保留 #%d %s [%s] %s"
-                        % (i, tc(cands[i]["t"]), str(e.get("type", "?")),
-                           str(e.get("reason", ""))[:58]))
-                else:
-                    log("  AI 丢弃 #%d %s [%s] %s"
-                        % (i, tc(cands[i]["t"]), str(e.get("type", "?")),
-                           str(e.get("reason", ""))[:58]))
-        for i in idx:
-            dec.setdefault(i, True)
-        bar.update(min(n, s0 + batch))
+            if not (0 <= p < len(gids)):
+                continue
+            g = gids[p]
+            dec[g] = bool(e.get("keep", True))
+            if dec[g]:
+                log("  AI 保留 #%d %s [%s] %s"
+                    % (g, tc(cands[g]["t"]), str(e.get("type", "?")),
+                       str(e.get("reason", ""))[:58]))
+            else:
+                log("  AI 丢弃 #%d %s [%s] %s"
+                    % (g, tc(cands[g]["t"]), str(e.get("type", "?")),
+                       str(e.get("reason", ""))[:58]))
+        for g in gids:
+            dec.setdefault(g, True)
+        bar.update(min(tot, s0 + batch))
     bar.done()
     with open(os.path.join(ai_dir, "decisions.json"), "w") as fh:
-        json.dump(dict(pages=[dict(i=i, keep=dec.get(i, True)) for i in range(n)]),
+        json.dump(dict(pages=[dict(i=g, keep=dec.get(g, True)) for g in idx_all]),
                   fh, ensure_ascii=False, indent=1)
     return dec
 
@@ -2012,6 +2074,186 @@ def load_decisions(path):
     return out
 
 
+# --------------------------------------------------------------------------- #
+# 缓存：扫描过一次的视频，指纹/灰度小图/候选/页面 PNG 留在 .slide2pdf_cache 里
+# --------------------------------------------------------------------------- #
+CACHE_NAME = ".slide2pdf_cache"
+
+
+def _cache_root(video, explicit=None):
+    """缓存根目录：默认放视频旁边的 .slide2pdf_cache/，写不了就退到当前目录。"""
+    if explicit:
+        root = os.path.abspath(explicit)
+        os.makedirs(root, exist_ok=True)
+        return root
+    base = os.path.dirname(os.path.abspath(video)) if video else os.getcwd()
+    root = os.path.join(base, CACHE_NAME)
+    try:
+        os.makedirs(root, exist_ok=True)
+        return root
+    except OSError:
+        root = os.path.join(os.getcwd(), CACHE_NAME)
+        os.makedirs(root, exist_ok=True)
+        return root
+
+
+def _cache_load(root):
+    p = os.path.join(root, "index.json")
+    idx = {"next_seq": 1, "entries": []}
+    if os.path.exists(p):
+        try:
+            with open(p) as fh:
+                v = json.load(fh)
+            if isinstance(v, dict) and "entries" in v:
+                idx = v
+        except ValueError:
+            pass
+    idx.setdefault("next_seq", 1)
+    idx.setdefault("entries", [])
+    return idx
+
+
+def _cache_save(root, idx):
+    with open(os.path.join(root, "index.json"), "w") as fh:
+        json.dump(idx, fh, ensure_ascii=False, indent=1)
+
+
+def _cache_key(video, info, crop, settings):
+    st = os.stat(video)
+    h = hashlib.sha1()
+    for x in (os.path.basename(video), st.st_size, int(st.st_mtime),
+              round(info["dur"], 3), info["fps"], info["w"], info["h"], crop,
+              json.dumps(settings, sort_keys=True)):
+        h.update(repr(x).encode("utf-8"))
+    return h.hexdigest()[:10]
+
+
+def _safe(name):
+    return re.sub(r"[^\w.\-\u4e00-\u9fa5]+", "_", name)[:40]
+
+
+def cache_find(root, key):
+    idx = _cache_load(root)
+    for e in idx["entries"]:
+        if e.get("key") == key and os.path.isdir(e["dir"]):
+            return e
+    return None
+
+
+def cache_put(root, video, info, crop, key, settings, fp_raw, small_raw,
+              cands, pngs):
+    """把这次扫描的中间产物落盘，并登记到 index.json（序号自增）。"""
+    idx = _cache_load(root)
+    entry = next((e for e in idx["entries"] if e.get("key") == key), None)
+    if entry and os.path.isdir(entry["dir"]):
+        d = entry["dir"]
+        shutil.rmtree(d, ignore_errors=True)
+    else:
+        seq = int(idx.get("next_seq", len(idx["entries"]) + 1))
+        stem = re.sub(r"\.\w+$", "", os.path.basename(video))
+        d = os.path.join(root, "%03d_%s_%s" % (seq, _safe(stem), key))
+        idx["next_seq"] = seq + 1
+        entry = dict(seq=seq, key=key, dir=d)
+        idx["entries"].append(entry)
+    os.makedirs(os.path.join(d, "pages"), exist_ok=True)
+    for f in ("fp.raw", "small.raw"):
+        src = os.path.join(os.path.dirname(fp_raw), f)
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(d, f))
+    with open(os.path.join(d, "cands.json"), "w") as fh:
+        json.dump(cands, fh, ensure_ascii=False)
+    for i, png in enumerate(pngs):
+        shutil.copy2(png, os.path.join(d, "pages", "%04d.png" % i))
+    entry.update(name=os.path.basename(video), path=os.path.abspath(video),
+                 size=os.path.getsize(video), dur=round(info["dur"], 3),
+                 fps=info["fps"], w=info["w"], h=info["h"], crop=list(crop),
+                 settings=settings, pages=len(pngs),
+                 created=entry.get("created") or time.strftime("%Y-%m-%d %H:%M:%S"))
+    with open(os.path.join(d, "meta.json"), "w") as fh:
+        json.dump(entry, fh, ensure_ascii=False, indent=1)
+    _cache_save(root, idx)
+    return entry
+
+
+def cache_renumber(root):
+    """按时间顺序把序号重排成 001、002…（目录名一起改）。"""
+    idx = _cache_load(root)
+    ents = sorted(idx["entries"], key=lambda e: (e.get("created", ""), e.get("seq", 0)))
+    n = 1
+    for e in ents:
+        stem = re.sub(r"\.\w+$", "", str(e.get("name", "video")))
+        new = os.path.join(root, "%03d_%s_%s" % (n, _safe(stem), e.get("key", "x")))
+        old = e.get("dir")
+        if old and os.path.isdir(old) and os.path.abspath(old) != os.path.abspath(new):
+            try:
+                os.rename(old, new)
+            except OSError:
+                new = old
+        e["dir"], e["seq"] = new, n
+        n += 1
+    idx["entries"] = ents
+    idx["next_seq"] = n
+    _cache_save(root, idx)
+    return len(ents)
+
+
+def cache_list(root, show=False):
+    idx = _cache_load(root)
+    if not idx["entries"]:
+        log("缓存是空的：%s" % root)
+        return 0
+    tot = 0
+    log("缓存目录：%s" % root)
+    log("  序号  视频  页数  大小  创建时间  目录")
+    for e in sorted(idx["entries"], key=lambda x: x.get("seq", 0)):
+        sz = 0
+        if e.get("dir") and os.path.isdir(e["dir"]):
+            for r, _, fs in os.walk(e["dir"]):
+                for f in fs:
+                    try:
+                        sz += os.path.getsize(os.path.join(r, f))
+                    except OSError:
+                        pass
+        tot += sz
+        log("  %3d   %s   %s 页  %.1f MB  %s  %s"
+            % (e.get("seq", 0), str(e.get("name", "?"))[:34], e.get("pages", "?"),
+               sz / 1048576.0, e.get("created", "?"),
+               os.path.basename(str(e.get("dir", "")))))
+    log("  合计 %.1f MB" % (tot / 1048576.0))
+    return len(idx["entries"])
+
+
+def cache_rm(root, which):
+    """which: 序号（如 3 / 003）或 all。删完自动重排序号。"""
+    idx = _cache_load(root)
+    if str(which).lower() == "all":
+        n = 0
+        for e in idx["entries"]:
+            if e.get("dir") and os.path.isdir(e["dir"]):
+                shutil.rmtree(e["dir"], ignore_errors=True)
+                n += 1
+        idx["entries"] = []
+        idx["next_seq"] = 1
+        _cache_save(root, idx)
+        log("已删除全部缓存：%d 个条目" % n)
+        return n
+    try:
+        seq = int(str(which).lstrip("0") or 0)
+    except ValueError:
+        raise SystemExit("--cache-rm 要写序号（如 3）或 all")
+    hit = [e for e in idx["entries"] if int(e.get("seq", 0)) == seq]
+    if not hit:
+        raise SystemExit("没有序号为 %d 的缓存条目（用 --cache-list 看）" % seq)
+    for e in hit:
+        if e.get("dir") and os.path.isdir(e["dir"]):
+            shutil.rmtree(e["dir"], ignore_errors=True)
+        idx["entries"].remove(e)
+    _cache_save(root, idx)
+    n = cache_renumber(root)
+    log("已删除序号 %d 的缓存，剩余 %d 条已重排" % (seq, n))
+    return len(hit)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="把课件录屏视频还原成 PDF（静止换页检测 + 无损位图合成）",
@@ -2096,6 +2338,14 @@ def main(argv=None):
                     help="抽帧方式：auto=先试 select 表达式，失败或候选过多自动改逐帧 seek；"
                          "select=只用表达式；seek=只用逐帧 seek（最稳，慢些）")
     g4.add_argument("--keep-temp", action="store_true", help="保留临时目录")
+    g5 = ap.add_argument_group("缓存")
+    g5.add_argument("--cache", choices=("on", "off"), default="on",
+                    help="扫描结果缓存到视频旁的 .slide2pdf_cache/（默认 on）")
+    g5.add_argument("--cache-dir", metavar="DIR", help="缓存目录（默认 <视频目录>/.slide2pdf_cache）")
+    g5.add_argument("--cache-list", action="store_true", help="列出缓存条目")
+    g5.add_argument("--cache-rm", metavar="SEQ|all",
+                    help="删除某条缓存（序号见 --cache-list）或全部，删完自动重排序号")
+    g5.add_argument("--cache-renumber", action="store_true", help="把缓存序号重排成 001,002…")
     g4.add_argument("--bg-color", metavar="COLOR",
                     help="背景统一：把课件底色换成该颜色（#RRGGBB / 白 / 米白 / rgb(…)）；"
                          "off=不改（默认）")
@@ -2151,6 +2401,16 @@ def main(argv=None):
         if not cfg["key"]:
             log("⚠ 没有密钥：用 --ai-key，或设环境变量（见 --ai-list）")
         return ai_test(cfg["endpoint"], cfg["key"], cfg["model"])
+
+    if a.cache_list or a.cache_rm or a.cache_renumber:
+        root = _cache_root(a.video, a.cache_dir)
+        if a.cache_rm:
+            cache_rm(root, a.cache_rm)
+        if a.cache_renumber:
+            log("已重排 %d 条缓存序号" % cache_renumber(root))
+        if a.cache_list or not (a.cache_rm or a.cache_renumber):
+            cache_list(root, show=True)
+        return 0
 
     if a.doctor:                                 # 只做自检，不需要视频
         doctor(a.ffmpeg, a.ffprobe)
@@ -2247,6 +2507,18 @@ def main(argv=None):
     step_mode = bool(a.every or a.every_sec)
     dedupe_on = a.dedupe if a.dedupe is not None else (not step_mode)
 
+    cache_settings = dict(scan_fps=float(a.scan_fps), thr=a.thr,
+                          min_hold=a.min_hold, mask_anim=a.mask_anim,
+                          keep_motion=a.keep_motion, ink_thr=a.ink_thr,
+                          blank_ink=str(a.blank_ink), keep_blank=a.keep_blank,
+                          start=round(start, 3), dur=round(dur, 3), step_mode=step_mode,
+                          every=a.every, every_sec=a.every_sec, crop=list(crop))
+    cache_root = cache_key = entry = None
+    if a.cache == "on" and not step_mode:
+        cache_root = _cache_root(a.video, a.cache_dir)
+        cache_key = _cache_key(a.video, info, crop, cache_settings)
+        entry = cache_find(cache_root, cache_key)
+
     tmp = tempfile.mkdtemp(prefix="slide2pdf-")
     try:
         if step_mode:
@@ -2271,55 +2543,91 @@ def main(argv=None):
                           conf="step", blank_risk=False)
                      for i in range(len(pngs))]
         else:
-            log("[1/3] 指纹扫描：%d x %d @ %g fps（每秒 %g 帧）..."
-                % (GW, GH, float(a.scan_fps), float(a.scan_fps)))
-            a.scan_fps = float(a.scan_fps)
-            A, raw = fingerprint(ffmpeg, a.video, crop, a.scan_fps, tmp,
-                                 start=start, dur=dur)
-            try:
-                b_lo, b_hi = [float(x) for x in str(a.blank_ink).split(",")]
-            except ValueError:
-                raise SystemExit("--blank-ink 要写成 LO,HI，例如 0.6,99")
-            cands, dropped, st = analyse(A, float(a.scan_fps), a.thr, a.min_hold,
-                                         a.mask_anim, a.keep_motion,
-                                         not a.keep_blank and a.ai == "off",
-                                         ink_thr=a.ink_thr,
-                                         blank_lo=b_lo, blank_hi=b_hi)
-            for c in cands:
-                c["t"] += start
-            for d in dropped:
-                d["s"] += start
-                d["e"] += start
-            log("[2/3] 采样 %d 帧 → 变化区间 %d 个 → 静止段 %d 个 → 页面候选 %d 页"
-                % (st["frames"], st["blocks"], st["runs"], len(cands)))
-            if a.dry_run:
+            if entry:
+                log("[1/3] 缓存命中：%s" % os.path.basename(entry["dir"]))
+                with open(os.path.join(entry["dir"], "cands.json")) as fh:
+                    cands = json.load(fh)
+                pg = sorted(glob.glob(os.path.join(entry["dir"], "pages", "*.png")))
+                pngs = pg
+                n = os.path.getsize(os.path.join(entry["dir"], "small.raw")) // (SW * SH)
+                S = np.memmap(os.path.join(entry["dir"], "small.raw"), dtype=np.uint8,
+                              mode="r", shape=(n, SH, SW))
+                log("  [2/3] 复用 %d 页候选与灰度图（跳过解码与抽帧）" % len(cands))
+                if a.dry_run:
+                    for c in cands:
+                        log("  %s  dwell=%5.1fs ink=%5.1f%% %s%s"
+                            % (tc(c["t"]), c["dwell"], c["ink"], c["conf"],
+                               "  (空白风险)" if c["blank_risk"] else ""))
+                    return 0
+            else:
+                log("[1/3] 指纹扫描：%d x %d @ %g fps（每秒 %g 帧）..."
+                    % (GW, GH, float(a.scan_fps), float(a.scan_fps)))
+                a.scan_fps = float(a.scan_fps)
+                A, raw = fingerprint(ffmpeg, a.video, crop, a.scan_fps, tmp,
+                                     start=start, dur=dur)
+                try:
+                    b_lo, b_hi = [float(x) for x in str(a.blank_ink).split(",")]
+                except ValueError:
+                    raise SystemExit("--blank-ink 要写成 LO,HI，例如 0.6,99")
+                cands, dropped, st = analyse(A, float(a.scan_fps), a.thr, a.min_hold,
+                                             a.mask_anim, a.keep_motion,
+                                             not a.keep_blank and a.ai == "off",
+                                             ink_thr=a.ink_thr,
+                                             blank_lo=b_lo, blank_hi=b_hi)
                 for c in cands:
-                    log("  %s  dwell=%5.1fs ink=%5.1f%% %s%s"
-                        % (tc(c["t"]), c["dwell"], c["ink"], c["conf"],
-                           "  (空白风险)" if c["blank_risk"] else ""))
+                    c["t"] += start
                 for d in dropped:
-                    log("  丢弃 %s..%s %s" % (tc(d["s"]), tc(d["e"]), d["why"]))
-                return 0
-            pngs, S = extract(ffmpeg, a.video, crop, a.scan_fps,
-                              [c["frame"] for c in cands], tmp,
-                              start=start, dur=dur, total=len(cands),
-                              mode=a.extract_mode)
-            if len(pngs) != len(cands):
-                log("警告：抽到 %d 帧，候选 %d 页（可能有一帧落在片尾之外）"
-                    % (len(pngs), len(cands)))
+                    d["s"] += start
+                    d["e"] += start
+                log("[2/3] 采样 %d 帧 → 变化区间 %d 个 → 静止段 %d 个 → 页面候选 %d 页"
+                    % (st["frames"], st["blocks"], st["runs"], len(cands)))
+                if a.dry_run:
+                    for c in cands:
+                        log("  %s  dwell=%5.1fs ink=%5.1f%% %s%s"
+                            % (tc(c["t"]), c["dwell"], c["ink"], c["conf"],
+                               "  (空白风险)" if c["blank_risk"] else ""))
+                    for d in dropped:
+                        log("  丢弃 %s..%s %s" % (tc(d["s"]), tc(d["e"]), d["why"]))
+                    return 0
+                pngs, S = extract(ffmpeg, a.video, crop, a.scan_fps,
+                                  [c["frame"] for c in cands], tmp,
+                                  start=start, dur=dur, total=len(cands),
+                                  mode=a.extract_mode)
+                if len(pngs) != len(cands):
+                    log("警告：抽到 %d 帧，候选 %d 页（可能有一帧落在片尾之外）"
+                        % (len(pngs), len(cands)))
+
+                if a.cache == "on" and cache_root and cache_key:
+                    try:
+                        e = cache_put(cache_root, a.video, info, crop, cache_key,
+                                      cache_settings, raw, os.path.join(tmp, "small.raw"),
+                                      cands, pngs)
+                        log("  已写入缓存：%s（%d 页）"
+                            % (os.path.basename(e["dir"]), e.get("pages", 0)))
+                    except OSError as ex:
+                        log("  缓存写入失败（不影响结果）：%s" % ex)
 
         n0 = len(pngs)
         ai_on = (a.ai != "off")
 
-        # ---------- AI 辅助（可选）：先看全部候选，再去重 ----------
-        # 顺序很关键：同一页的"编辑态"和"放映态"是两张图，必须都交给 AI 才能挑出放映态。
-        # 若先跑 dedupe，编辑态可能把放映态合并掉，AI 再丢掉编辑态 → 整页丢失。
+        # ---------- ① AI 之前的预清理：只去掉"完全重复"的帧 ----------
+        # 用户要的语义：AI 之前只负责"重复帧"；build/编辑态/空白 交给模型判断。
+        # 只做 dup（像素几乎一样），所以不会把"同页内容多寡不同"的两张合并掉。
+        if ai_on or a.ai_apply:
+            base = dedupe(S, cands, True, mode="dup") if dedupe_on else list(range(n0))
+            if len(base) != n0:
+                log("  AI 前预清理：%d → %d 帧（只去完全重复，其余交给 AI）"
+                    % (n0, len(base)))
+        else:
+            base = None
+
+        # ---------- ② AI 判定（可选）----------
         dec = None
         if ai_on or a.ai_apply:
             stem = re.sub(r"\.pdf$", "", os.path.basename(out))
             ai_dir = os.path.join(os.path.dirname(out) or ".", stem + ".ai")
             if ai_on:
-                ai_export(ai_dir, cands, list(range(n0)), pngs, S,
+                ai_export(ai_dir, cands, base, pngs, S,
                           dict(video=os.path.basename(a.video), pages=n0))
                 log("  AI 清单：%s（%d 张候选页 + manifest.json + prompt.md）"
                     % (ai_dir, n0))
@@ -2330,21 +2638,23 @@ def main(argv=None):
                     log("  ⚠ %s 标称无视觉模型，判图可能失败；建议 glm/qwen/gemini"
                         % cfg["name"])
                 dec = ai_decide(ai_dir, cands, S, cfg["endpoint"], cfg["key"],
-                                cfg["model"], a.ai_batch)
+                                cfg["model"], a.ai_batch, only=base)
             elif a.ai_apply:
                 dec = load_decisions(a.ai_apply)
                 log("  按 %s 过滤页面…" % a.ai_apply)
 
+        # ---------- ③ 收尾：AI 之后再合并 build 态 ----------
         if dec is not None:
-            base = [k for k in range(n0) if dec.get(k, True)]
+            base2 = [k for k in base if dec.get(k, True)]
             log("  AI/人工决定：%d → %d 帧保留（丢弃 %d）"
-                % (n0, len(base), n0 - len(base)))
+                % (len(base), len(base2), len(base) - len(base2)))
+            keep = dedupe(S, cands, True, only=base2, mode="merge") if dedupe_on else base2
+        elif base is not None:
+            keep = base
         else:
-            base = list(range(n0))
+            keep = dedupe(S, cands, True, mode="both") if dedupe_on else list(range(n0))
 
-        keep = dedupe(S, cands, True, only=base) if dedupe_on else base
-
-        # 转场中间态安全网（像素规则；AI 模式下交给模型判断）
+        # ---------- ④ 转场中间态安全网（像素规则；AI 模式下交给模型） ----------
         if ai_on:
             log("  AI 模式：不再用像素规则丢“空白页/转场中间态”")
         elif not a.keep_wipe:
