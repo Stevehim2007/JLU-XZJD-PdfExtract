@@ -1771,7 +1771,7 @@ AI_PROVIDERS = {
     "gemini": ("Google Gemini",
                "https://generativelanguage.googleapis.com/v1beta/openai",
                "gemini-2.0-flash", ("GEMINI_API_KEY", "GOOGLE_API_KEY"), True),
-    "deepseek": ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat",
+    "deepseek": ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash",
                  ("DEEPSEEK_API_KEY",), True),
     "ollama": ("本地 Ollama", "http://127.0.0.1:11434/v1", "qwen2.5vl:7b", (), True),
 }
@@ -1783,6 +1783,23 @@ AI_MODEL_HINTS = [
     (r"^gemini", "gemini"),
     (r"^deepseek", "deepseek"),
 ]
+
+
+AI_MODEL_ALIASES = {
+    # 老模型名 → 现役模型名（按官方 /models 实测核实；没列到的名字原样发出去）
+    "deepseek": {"deepseek-chat": "deepseek-flash",       # 2026-12 实测：旧名会被服务端
+                                                          # 隐式映射，但官方 /models 只列
+                                                          # deepseek-flash / deepseek-v4-pro
+                 "deepseek-reasoner": "deepseek-v4-pro"},
+}
+
+
+def _normalize_model(provider, model):
+    """把老模型名映射到现役名字；未知的原样返回（自定义网关起什么名都行）。"""
+    for old, new in AI_MODEL_ALIASES.get(provider, {}).items():
+        if model == old or model.startswith(old + "-"):
+            return new
+    return model
 
 
 def infer_provider(model):
@@ -1828,6 +1845,7 @@ def resolve_ai(provider=None, endpoint=None, model=None, key=None):
                 break
     if not k and os.environ.get("OPENAI_API_KEY"):
         k = os.environ["OPENAI_API_KEY"]
+    mdl = _normalize_model(prov, mdl)
     return dict(provider=prov, name=name, endpoint=ep, model=mdl, key=k,
                 vision=vis)
 
