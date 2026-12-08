@@ -1117,6 +1117,11 @@ def wipe_metrics(a, ink_thr=200, band_ink=0.002):
 
 
 def pair_metrics(S, i, j):
+    """返回 (chg, loss, add) 及其"墨迹归一化"版本 (chg_ink, loss_ink, add_ink)。
+
+    课件页留白多（墨迹只占 2%~10%），整幅百分比会把"换了一整页"稀释成 chg≈8%，
+    落进重复页阈值里被误删；除以两页并集墨迹面积后，同一事实 chg_ink≈99.6%，一眼可分。
+    """
     n = len(S)
     if not (0 <= i < n and 0 <= j < n):
         # 以前这里用 i % len(S)：索引越界时会"绕回"去比错的帧，
@@ -1128,22 +1133,32 @@ def pair_metrics(S, i, j):
     chg = float((d > DIFF).mean()) * 100
     loss = float(((a < 200) & (b >= 200)).mean()) * 100   # 上一页有、这一页没了
     add = float(((a >= 200) & (b < 200)).mean()) * 100    # 这一页新增的
-    return chg, loss, add
+    ink = float((((a < 200) | (b < 200)).mean())) * 100   # 两页并集的墨迹面积
+    den = max(ink, 0.5)
+    return chg, loss, add, chg / den * 100, loss / den * 100, add / den * 100
 
 
-def _classify(chg, loss, add):
-    """给一对页面下结论：dup(重复) / build(同页补内容) / back(内容反而变少) / None(不同页)。"""
-    if chg < 3.0 or (chg < 10.0 and loss < 8.0 and add < 8.0):
+def _classify(chg, loss, add, chg_ink=None, loss_ink=None, add_ink=None,
+              dup_thr=25.0):
+    """给一对页面下结论：dup(重复) / build(同页补内容) / back(内容反而变少) / None(不同页)。
+
+    判据用"墨迹归一化"值：阈值 25 表示墨迹区里 1/4 变了才不算重复 ——
+    整幅百分比口径下留白多的两页换页也只有 chg≈8%，这个口径下是 99.6%。
+    """
+    if chg_ink is None:
+        chg_ink, loss_ink, add_ink = chg, loss, add
+    if chg_ink < dup_thr and loss_ink < dup_thr and add_ink < dup_thr:
         return "dup"
-    if chg < 60.0:
-        if loss <= 2.0 and add >= 0.5:
+    if chg_ink < 80.0:
+        if loss_ink <= 3.0 and add_ink >= 6.0:
             return "build"          # 正向 build：后一帧更完整
-        if add <= 2.0 and loss >= 0.5:
+        if add_ink <= 3.0 and loss_ink >= 6.0:
             return "back"           # 反向：后一帧反而更少（回退/淡出前的缺内容态）
     return None
 
 
-def dedupe(S, cands, verbose=False, only=None, mode="both", window=None, coarse_thr=12.0):
+def dedupe(S, cands, verbose=False, only=None, mode="both", window=None,
+           coarse_thr=12.0, dup_thr=25.0):
     """剔除重复页 + 合并同一页的多个 build 态。
 
     mode:
@@ -1178,8 +1193,9 @@ def dedupe(S, cands, verbose=False, only=None, mode="both", window=None, coarse_
             if ci is not None and coarse[k] is not None:
                 if float(np.abs(coarse[k] - ci).mean()) > coarse_thr:
                     continue
-            chg, loss, add = pair_metrics(S, k, i)
-            kind = _classify(chg, loss, add)
+            chg, loss, add, chg_ink, loss_ink, add_ink = pair_metrics(S, k, i)
+            kind = _classify(chg, loss, add, chg_ink, loss_ink, add_ink,
+                             dup_thr=dup_thr)
             if kind in ("dup", "back") and do_dup:
                 hit = (j, kind, chg, loss, add)
                 break
@@ -2333,6 +2349,8 @@ def main(argv=None):
                     help="强制开启重复页剔除")
     g4.add_argument("--no-dedupe", dest="dedupe", action="store_false",
                     help="关闭去重（--every 模式默认关闭）")
+    g4.add_argument("--dup-thr", type=float, default=25.0,
+                    help="重复页阈值：墨迹区变化率低于此值判为重复（默认 25%%）")
     g4.add_argument("--max-frames", type=int, default=500,
                     help="固定间隔模式最多抽多少帧，默认 500（防误操作）")
     g4.add_argument("--dpi", type=float, default=150, help="PDF 页面 DPI，默认 150")
@@ -2632,7 +2650,7 @@ def main(argv=None):
         # 用户要的语义：AI 之前只负责"重复帧"；build/编辑态/空白 交给模型判断。
         # 只做 dup（像素几乎一样），所以不会把"同页内容多寡不同"的两张合并掉。
         if ai_on or a.ai_apply:
-            base = dedupe(S, cands, True, mode="dup") if dedupe_on else list(range(n0))
+            base = dedupe(S, cands, True, mode="dup", dup_thr=a.dup_thr) if dedupe_on else list(range(n0))
             if len(base) != n0:
                 log("  AI 前预清理：%d → %d 帧（只去完全重复，其余交给 AI）"
                     % (n0, len(base)))
@@ -2666,11 +2684,23 @@ def main(argv=None):
             base2 = [k for k in base if dec.get(k, True)]
             log("  AI/人工决定：%d → %d 帧保留（丢弃 %d）"
                 % (len(base), len(base2), len(base) - len(base2)))
-            keep = dedupe(S, cands, True, only=base2, mode="merge") if dedupe_on else base2
+            # 安全网：AI 偶尔会把"与前面几乎完全相同"的页判成保留（漏检）。
+            # 对 AI 保留的帧再跑一遍像素去重（只去 dup，不吃 build/back），
+            # 谁被它删掉就在日志里写明"AI 漏检"。
+            if dedupe_on and len(base2) > 1:
+                pre = list(base2)
+                base2 = dedupe(S, cands, False, only=base2, mode="dup",
+                               dup_thr=a.dup_thr)
+                if len(base2) != len(pre):
+                    for i in pre:
+                        if i not in base2:
+                            log("  复核：AI 漏检的重复页 %s 已剔除"
+                                % tc(cands[i]["t"]))
+            keep = dedupe(S, cands, True, only=base2, mode="merge", dup_thr=a.dup_thr) if dedupe_on else base2
         elif base is not None:
             keep = base
         else:
-            keep = dedupe(S, cands, True, mode="both") if dedupe_on else list(range(n0))
+            keep = dedupe(S, cands, True, mode="both", dup_thr=a.dup_thr) if dedupe_on else list(range(n0))
 
         # ---------- ④ 转场中间态安全网（像素规则；AI 模式下交给模型） ----------
         if ai_on:
