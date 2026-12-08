@@ -944,10 +944,10 @@ def extract(ffmpeg, path, crop, fps, frames, outdir, pred=True,
     def build(flags, with_pred):
         """flags = 不补帧参数（不同 ffmpeg 版本名字不一样）。"""
         cmd = ([ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-v", "error",
-                "-progress", "pipe:1",
-                "-fps_mode", "passthrough"]     # select 丢帧后禁止 CFR 补帧
+                "-progress", "pipe:1"]
                + seek_args(start, dur)
                + ["-i", path, "-an", "-sn", "-filter_complex", vf,
+                  # 不补帧参数是"输出"选项,必须放在 -i 之后(flags 会同时加到两个输出上)
                   "-map", "[o1]"] + list(flags))
         if max_frames:
             cmd += ["-frames:v", str(int(max_frames))]
