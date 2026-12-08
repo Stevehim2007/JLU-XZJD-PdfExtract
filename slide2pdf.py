@@ -944,7 +944,8 @@ def extract(ffmpeg, path, crop, fps, frames, outdir, pred=True,
     def build(flags, with_pred):
         """flags = 不补帧参数（不同 ffmpeg 版本名字不一样）。"""
         cmd = ([ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-v", "error",
-                "-progress", "pipe:1"]
+                "-progress", "pipe:1",
+                "-fps_mode", "passthrough"]     # select 丢帧后禁止 CFR 补帧
                + seek_args(start, dur)
                + ["-i", path, "-an", "-sn", "-filter_complex", vf,
                   "-map", "[o1]"] + list(flags))
@@ -973,7 +974,8 @@ def extract(ffmpeg, path, crop, fps, frames, outdir, pred=True,
                      "[b]scale=%d:%d:flags=area,format=gray[o2]"
                      % (cw, ch, cx, cy, SW, SH),
                      "-map", "[o1]"])
-            tail = (["-map", "[o2]", "-f", "rawvideo", "-pix_fmt", "gray",
+            tail = (["-map", "[o2]", "-fps_mode", "passthrough",
+                     "-f", "rawvideo", "-pix_fmt", "gray",
                      "-frames:v", "1", raw_i])   # 每个输出都要限量，否则写满磁盘
             for attempt in ("pred", "plain"):
                 if attempt == "pred" and not with_pred:
@@ -1703,28 +1705,42 @@ def apply_bg(ffmpeg, video, crop, png_list, target, tol,
         ok[0] += 1
 
     if vf_prefix:
-        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-v", "error",
-               "-ss", "%.3f" % start, "-i", video, "-an", "-sn",
-               "-vf", vf_prefix + ",format=rgb24",
-               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, bufsize=fb * 4)
-        bar = Bar(len(png_list), "  背景统一")
-        try:
-            for k, png in enumerate(png_list):
-                buf = p.stdout.read(fb)
-                if not buf or len(buf) < fb:
-                    break
-                one(buf, png)
-                bar.update(k + 1)
-        finally:
-            p.stdout.close()
-            err = p.stderr.read().decode("utf-8", "replace")
-            p.stderr.close()
-            rc = p.wait()
-            bar.done()
-        if ok[0] == len(png_list):
-            return ok[0]
+        # 关键：select 会丢帧造成输出时间戳跳跃，rawvideo muxer 默认按 CFR
+        # 用"最后一帧"把时间线填满 → 读到的第 4、5… 张是重复的填充帧。
+        # 必须 passthrough 逐帧直通（老 ffmpeg 用 -vsync 0）。
+        for passthru in (["-fps_mode", "passthrough"], ["-vsync", "0"], []):
+            cmd = ([ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-v", "error",
+                    "-ss", "%.3f" % start, "-i", video, "-an", "-sn"]
+                   + passthru +
+                   ["-vf", vf_prefix + ",format=rgb24",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, bufsize=fb * 4)
+            bar = Bar(len(png_list), "  背景统一")
+            nread = 0
+            try:
+                for k, png in enumerate(png_list):
+                    buf = p.stdout.read(fb)
+                    if not buf or len(buf) < fb:
+                        break
+                    nread += 1
+                    one(buf, png)
+                    bar.update(k + 1)
+            finally:
+                p.stdout.close()
+                err = p.stderr.read().decode("utf-8", "replace")
+                p.stderr.close()
+                rc = p.wait()
+                bar.done()
+            # 双保险：帧数不对（select 失效/填充仍在）→ 换 passthrough 再试/回退逐帧
+            if nread == len(png_list) and ok[0] == len(png_list):
+                return ok[0]
+            if rc != 0:
+                log("  一次性重取失败（rc=%d）：%s" % (rc, err.strip()[:300]))
+            if passthru:
+                log("  帧数不符（读到 %d/%d），换方式重试…"
+                    % (nread, len(png_list)))
+        log("  改为逐帧重取（%d 页）…" % len(png_list))
         if rc != 0:
             log("  一次性重取失败（rc=%d）：%s" % (rc, err.strip()[:300]))
         log("  改为逐帧重取（%d 页）…" % len(png_list))
