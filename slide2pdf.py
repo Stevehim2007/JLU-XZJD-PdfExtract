@@ -2128,6 +2128,7 @@ def load_decisions(path):
 # 缓存：扫描过一次的视频，指纹/灰度小图/候选/页面 PNG 留在 .slide2pdf_cache 里
 # --------------------------------------------------------------------------- #
 CACHE_NAME = ".slide2pdf_cache"
+TOOL_VERSION = "1.1"          # 缓存键组成部分：修 bug 后旧缓存自动失效
 
 
 def _cache_root(video, explicit=None):
@@ -2171,7 +2172,8 @@ def _cache_save(root, idx):
 def _cache_key(video, info, crop, settings):
     st = os.stat(video)
     h = hashlib.sha1()
-    for x in (os.path.basename(video), st.st_size, int(st.st_mtime),
+    for x in (TOOL_VERSION,                       # 工具修复后旧缓存自动失效
+              os.path.basename(video), st.st_size, int(st.st_mtime),
               round(info["dur"], 3), info["fps"], info["w"], info["h"], crop,
               json.dumps(settings, sort_keys=True)):
         h.update(repr(x).encode("utf-8"))
@@ -2286,6 +2288,7 @@ def cache_rm(root, which):
         idx["next_seq"] = 1
         _cache_save(root, idx)
         log("已删除全部缓存：%d 个条目" % n)
+        log("提示：AI 导出目录（*.ai，含 decisions.json）不属于缓存，需要的话请手动删除")
         return n
     try:
         seq = int(str(which).lstrip("0") or 0)
@@ -2455,6 +2458,8 @@ def main(argv=None):
         return ai_test(cfg["endpoint"], cfg["key"], cfg["model"])
 
     if a.cache_list or a.cache_rm or a.cache_renumber:
+        if not a.video and not a.cache_dir:
+            raise SystemExit("管理缓存要指明位置：给视频路径，或用 --cache-dir 指缓存目录")
         root = _cache_root(a.video, a.cache_dir)
         if a.cache_rm:
             cache_rm(root, a.cache_rm)
@@ -2654,8 +2659,9 @@ def main(argv=None):
                         e = cache_put(cache_root, a.video, info, crop, cache_key,
                                       cache_settings, raw, os.path.join(tmp, "small.raw"),
                                       cands, pngs)
-                        log("  已写入缓存：%s（%d 页）"
-                            % (os.path.basename(e["dir"]), e.get("pages", 0)))
+                        log("  已写入缓存：%s（%d 页，位于 %s）"
+                            % (os.path.basename(e["dir"]), e.get("pages", 0),
+                               cache_root))
                     except OSError as ex:
                         log("  缓存写入失败（不影响结果）：%s" % ex)
 
