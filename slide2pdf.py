@@ -1655,8 +1655,26 @@ def _png_bytes(w, h, buf, channels=3):
 
 
 def png_write(path, w, h, buf, channels=3):
-    with open(path, "wb") as fh:
-        fh.write(_png_bytes(w, h, buf, channels))
+    """原子写：先写同目录临时文件再 replace，避免网盘/杀毒软件锁住目标文件时报
+    OSError 22 (Invalid argument) / 5 (拒绝访问)。"""
+    data = _png_bytes(w, h, buf, channels)
+    d = os.path.dirname(path) or "."
+    last = None
+    for attempt in range(3):
+        tmp = os.path.join(d, ".%s.tmp%d" % (os.path.basename(path), attempt))
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, path)
+            return
+        except OSError as ex:
+            last = ex
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            time.sleep(0.3 * (attempt + 1))
+    raise last
 
 
 def estimate_bg(a, light_min=170):
